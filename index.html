@@ -1102,6 +1102,18 @@ function overlapPenalty(cs, hitsOf){
   });
   return pen;
 }
+// capstones: anything a program lists under a capstone/senior/thesis/clinic group, or titled that way
+const CAP_RE = /capstone|senior|thesis|\bclinic\b|culminating/i;
+let CAPS = null;
+function isCapstone(s){
+  if (!CAPS) {
+    CAPS = new Set();
+    Object.values(D.programs).flat().forEach(p => [...p.g, ...(p.dual?.g || [])].forEach(g => {
+      if (CAP_RE.test(g.t)) g.o.forEach(sl => slotCodes(sl).forEach(x => CAPS.add(x.join(' '))));
+    }));
+  }
+  return CAPS.has(`${s.code} ${s.aff}`) || CAP_RE.test(s.title);
+}
 function scoreSec(s, ctx){
   let v = 0; const tags = [];
   if (isWanted(s)) { v += 10; tags.push(['You asked for this','maj']); }
@@ -1119,6 +1131,7 @@ function scoreSec(s, ctx){
   v -= Math.abs(secDiff(s) - DIFFS[st.diff][1]) * 1.1;
   if ((st.year === 'fy' || st.year === 'so') && s.num >= 100) v -= st.year === 'fy' ? 2.5 : 1;
   if (st.year === 'fy' && s.areas.includes('2FYA')) v += .5;
+  if (st.year !== 'sr' && isCapstone(s)) { if (!isWanted(s)) v -= st.year === 'jr' ? 5 : 10; tags.push(['Capstone, usually taken senior year','warn']); }
   if (s.aff === st.school || (st.school !== 'HM' && s.aff === 'KS')) v += .4;
   const miss = missingPre(s); if (miss.length) { v -= 6; tags.push([`Check prereq: ${miss.map(x => /^[A-Z]+\d/.test(x) ? fmtCode(x) : x).join(' or ')}`,'warn']); }
   return {v, tags};
