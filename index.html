@@ -1034,8 +1034,9 @@ function effGroups(p){
 }
 const slotWaived = (g, sl) => g.wc.some(c => sl.split('|').includes(c));
 const patHit = (g, code, aff) => !!(g.p && new RegExp(g.p).test(`${code} ${aff}`) && !(g.px && new RegExp(g.px).test(code)));
-function groupHit(g, code, aff){
-  if (g.o.some(sl => !slotWaived(g, sl) && slotHas(sl, code, aff))) return 'slot';
+// slots already filled (say by CSCI060 in "CSCI046|CSCI060") don't want their alternatives
+function groupHit(g, code, aff, filled){
+  if (g.o.some(sl => !slotWaived(g, sl) && !filled?.has(sl) && slotHas(sl, code, aff))) return 'slot';
   return patHit(g, code, aff) ? 'pat' : null;
 }
 // how far along each group is, from past courses plus an optional schedule; a course counts once per program
@@ -1044,13 +1045,13 @@ function progProgress(p, cs = []){
   const plan = cs.filter(c => !st.past.includes(c.code)).map(c => ({code:c.code, aff:c.aff, done:false}));
   const all = [...past, ...plan], used = new Set();
   const gs = effGroups(p);
-  const out = gs.map(g => ({g, need: g.n == null ? null : Math.max(0, g.n - g.w), by: []}));
+  const out = gs.map(g => ({g, need: g.n == null ? null : Math.max(0, g.n - g.w), by: [], filled: new Set()}));
   [...out].sort((a, b) => a.g.e - b.g.e).forEach(x => {
     const cap = x.need == null ? Infinity : x.need;
     x.g.o.forEach(sl => {
       if (x.by.length >= cap || slotWaived(x.g, sl)) return;
       const hit = all.find(c => !used.has(c.code) && slotHas(sl, c.code, c.done ? null : c.aff));
-      if (hit) { used.add(hit.code); x.by.push(hit); }
+      if (hit) { used.add(hit.code); x.by.push(hit); x.filled.add(sl); }
     });
     all.forEach(c => { if (x.by.length < cap && !used.has(c.code) && patHit(x.g, c.code, c.aff)) { used.add(c.code); x.by.push(c); } });
   });
@@ -1061,13 +1062,46 @@ function progProgress(p, cs = []){
 function progWants(p, s, open){
   let best = null;
   (open || progProgress(p).filter(x => x.need == null || x.done < x.need)).forEach(x => {
-    const h = groupHit(x.g, s.code, s.aff); if (!h) return;
+    const h = groupHit(x.g, s.code, s.aff, x.filled); if (!h) return;
     const k = h === 'slot' && !x.g.e && p.s ? 'req' : 'opt';
     if (k === 'req' || !best) best = k;
   });
   return best;
 }
 const openGroups = p => progProgress(p).filter(x => x.need == null || x.done < x.need);
+// alternatives in one slot ("CSCI046 CM|CSCI060 HM") are interchangeable, so taking one covers the others
+function sameMap(progs){
+  const m = new Map(); // "CODE AFF" -> the past course that covers it
+  progs.forEach(p => effGroups(p).forEach(g => g.o.forEach(sl => {
+    const alts = slotCodes(sl), took = alts.find(([c]) => st.past.includes(c));
+    if (took) alts.forEach(([c, a]) => { const k = `${c} ${a}`; if (!st.past.includes(c) && !m.has(k)) m.set(k, took[0]); });
+  })));
+  return m;
+}
+let SAME = new Map();
+const isCovered = s => SAME.has(`${s.code} ${s.aff}`);
+// which open groups (and which of their slots) a section would fill, so a schedule isn't credited twice for one slot
+function slotHits(s, ctx){
+  const hits = [];
+  [[ctx.majors, 5, 3], [ctx.minors, 3, 2]].forEach(([ps, wr, wo]) => ps.forEach(p => ctx.open.get(p.n).forEach(x => {
+    const sl = x.g.o.find(sl => !slotWaived(x.g, sl) && !x.filled.has(sl) && slotHas(sl, s.code, s.aff));
+    if (!sl && !patHit(x.g, s.code, s.aff)) return;
+    hits.push({x, sl, w: sl && !x.g.e && p.s ? wr : wo});
+  })));
+  return hits;
+}
+function overlapPenalty(cs, hitsOf){
+  const per = new Map();
+  cs.forEach(s => hitsOf.get(s.id).forEach(h => (per.get(h.x) || per.set(h.x, []).get(h.x)).push(h)));
+  let pen = 0;
+  per.forEach((hs, x) => {
+    if (hs.length < 2) return;
+    const room = x.need == null ? Infinity : x.need - x.done;
+    const useful = Math.min(room, new Set(hs.filter(h => h.sl).map(h => h.sl)).size + hs.filter(h => !h.sl).length);
+    if (hs.length > useful) pen += Math.min(...hs.map(h => h.w)) * (hs.length - useful);
+  });
+  return pen;
+}
 function scoreSec(s, ctx){
   let v = 0; const tags = [];
   if (isWanted(s)) { v += 10; tags.push(['You asked for this','maj']); }
@@ -1102,8 +1136,9 @@ function build(){
   const ctx = context();
   const base = new Map();
   BELOW = belowMap();
+  SAME = sameMap([...ctx.majors, ...ctx.minors]);
   const locked = st.locked.map(byId).filter(Boolean);
-  const elig = SECS.filter(s => locked.includes(s) || (usable(s) && !st.past.includes(s.code) && !isBelow(s) && !blockedBy(s) && (!missingPre(s).length || isWanted(s))));
+  const elig = SECS.filter(s => locked.includes(s) || (usable(s) && !st.past.includes(s.code) && !isBelow(s) && !isCovered(s) && !blockedBy(s) && (!missingPre(s).length || isWanted(s))));
   elig.forEach(s => base.set(s.id, scoreSec(s, ctx)));
   // keep the best two sections of each course, then the top courses overall
   const byCourse = new Map();
@@ -1115,6 +1150,7 @@ function build(){
   const top = [...new Set([...wantedG, ...groups.slice(0, 24)])];
   const rest = top.flat().filter(s => !locked.includes(s)).sort((a,b) => base.get(b.id).v - base.get(a.id).v);
   const cands = [...locked, ...rest];
+  const hitsOf = new Map(cands.map(s => [s.id, slotHits(s, ctx)]));
   const M = buildConflicts(cands);
   const N = Math.min(st.load, 5);
   const geW = st.majors.length ? 3 : 3.6;
@@ -1123,7 +1159,7 @@ function build(){
   const combos = []; let valid = 0;
   const score = idx => {
     const cs = idx.map(i => cands[i]);
-    let v = cs.reduce((a,s) => a + base.get(s.id).v, 0);
+    let v = cs.reduce((a,s) => a + base.get(s.id).v, 0) - overlapPenalty(cs, hitsOf);
     gp0.forEach(p => {
       if (p.info) return;
       const room = p.need == null ? 2 : p.need - p.done; if (room <= 0) return;
@@ -1173,6 +1209,7 @@ function build(){
     const secs = SECS.filter(s => s.code === code && (!aff || s.aff === aff));
     if (st.past.includes(code)) notes.push(`You've already taken ${label}, so I skipped it.`);
     else if (BELOW.has(baseCode(code))) notes.push(`I skipped ${label} because you've already taken ${fmtCode(BELOW.get(baseCode(code)))}, which comes after it.`);
+    else if (secs.length && secs.every(isCovered)) notes.push(`I skipped ${label} because you've already taken ${fmtCode(SAME.get(`${code} ${secs[0].aff}`))}, which counts for the same requirement.`);
     else if (secs.length && secs.filter(usable).every(blockedBy)) notes.push(`Every section of ${label} falls in a time you blocked off.`);
     else if (!secs.length) notes.push(`${label} isn't on Hyperschedule for Spring 2027.`);
     else if (!secs.some(usable)) notes.push(`${label} is offered, but not as a regular full-credit class I can place on a weekly grid.`);
@@ -1456,7 +1493,7 @@ function substitutes(id){
   const outGE = new Set(geProgress().filter(p => !p.info && (p.need == null || p.done < p.need) && ruleHits(p.g, out).length).map(p => p.g.k));
   const progs = [...st.majors, ...st.minors].map(progByName).filter(Boolean);
   const ctx = context();
-  return SECS.filter(c => c.id !== id && usable(c) && !st.past.includes(c.code) && !isBelow(c) && !blockedBy(c) && !missingPre(c).length
+  return SECS.filter(c => c.id !== id && usable(c) && !st.past.includes(c.code) && !isBelow(c) && !isCovered(c) && !blockedBy(c) && !missingPre(c).length
       && !rest.some(r => r.code === c.code || r.slots.some(x => c.slots.some(y => x.d === y.d && x.s < y.e && y.s < x.e))))
     .map(c => {
       const b = result.base.get(c.id) || scoreSec(c, ctx);
