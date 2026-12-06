@@ -1,3 +1,6 @@
 raw/
 .DS_Store
 .vercel
+__pycache__/
+pipeline/hs/
+pipeline/rmp/
